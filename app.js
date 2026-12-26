@@ -118,7 +118,7 @@ function friendlyDbError(error) {
 /* ---------- AniList ---------- */
 
 const MEDIA_FIELDS = `id title { english romaji } synonyms countryOfOrigin status chapters
-  startDate { year } description(asHtml: false) genres coverImage { extraLarge }`;
+  startDate { year } description(asHtml: false) genres bannerImage coverImage { extraLarge }`;
 
 async function anilist(query, variables) {
   let response;
@@ -795,18 +795,21 @@ function renderDiscover(view) {
       <input type="search" id="query" placeholder="Search by title" aria-label="Search by title" value="${esc(state.query)}" autocomplete="off">
       ${state.user ? '<button type="button" class="quiet" data-act="manual">Can\'t find it? Add it by hand</button>' : ''}
     </div>
+    <div id="spotlight"></div>
+    <div class="browse-bar">
     <div id="charts" class="tabs" role="group" aria-label="Browse manhwa"></div>
-    <div id="genres" class="tabs chips" role="group" aria-label="Genre"></div>
     <div class="tools filters">
       <select id="theme" aria-label="Category">
         <option value="">All categories</option>
         ${Object.entries(THEMES).map(([id, label]) => `<option value="${id}" ${state.theme === id ? 'selected' : ''}>${label}</option>`).join('')}
       </select>
       <select id="release" aria-label="Release status">
-        ${Object.entries({ '': 'Ongoing and finished', RELEASING: 'Ongoing', FINISHED: 'Finished' })
+        ${Object.entries({ '': 'Any status', RELEASING: 'Ongoing', FINISHED: 'Finished' })
           .map(([id, label]) => `<option value="${id}" ${state.release === id ? 'selected' : ''}>${label}</option>`).join('')}
       </select>
     </div>
+    </div>
+    <div id="genres" class="tabs chips" role="group" aria-label="Genre"></div>
     <div id="results"></div>
     <div id="more" aria-live="polite"></div>`;
   // Load the next page shortly before the bottom comes into view.
@@ -849,15 +852,33 @@ function resultHtml(media) {
     </article>`;
 }
 
+// The big banner: the top trending title that has wide artwork.
+function spotlightHtml() {
+  if (state.query.trim() || state.genre || state.theme || state.release || state.chart !== 'TRENDING_DESC') return '';
+  const media = state.results.slice(0, 10).find((m) => safeUrl(m.bannerImage, true));
+  if (!media) return '';
+  return `
+    <section class="spotlight" aria-label="Trending now">
+      <img src="${esc(safeUrl(media.bannerImage, true))}" alt="">
+      <div>
+        <h2>${esc(titleFor(media))}</h2>
+        <p class="tags">${esc(media.genres.slice(0, 3).join(' · '))}</p>
+        <p>${esc(plainText(media.description))}</p>
+        <button type="button" class="primary" data-act="pick" data-media="${mediaKey(media)}">${findOwned(media.id) ? 'Open' : 'Take a look'}</button>
+      </div>
+    </section>`;
+}
+
 function renderResults() {
   const box = document.getElementById('results');
   if (!box) return;
+  if (state.discoverState !== 'loading') document.getElementById('spotlight').innerHTML = spotlightHtml();
   document.getElementById('charts').innerHTML = state.query.trim() ? '' : Object.entries(CHARTS).map(([id, label]) =>
     `<button type="button" data-act="chart" data-chart="${id}" aria-pressed="${state.chart === id}">${label}</button>`).join('');
   document.getElementById('genres').innerHTML = ['', ...GENRES].map((genre) =>
     `<button type="button" data-act="genre" data-genre="${genre}" aria-pressed="${state.genre === genre}">${genre || 'All genres'}</button>`).join('');
   if (state.discoverState === 'loading') {
-    box.innerHTML = '<p class="nothing" role="status">Searching…</p>';
+    box.innerHTML = `<div class="grid" role="status" aria-label="Loading">${'<div class="blank"></div>'.repeat(12)}</div>`;
   } else if (state.discoverState === 'error') {
     box.innerHTML = `<p class="nothing">${esc(state.discoverError)}</p><button type="button" class="secondary" data-act="retry">Try again</button>`;
   } else if (!state.results.length) {
