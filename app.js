@@ -867,27 +867,117 @@ function resultHtml(media, reason) {
     </article>`;
 }
 
-// The big banner: the top trending title that has wide artwork.
-function spotlightHtml() {
-  if (state.query.trim() || state.genre || state.theme || state.release || state.chart !== 'TRENDING_DESC') return '';
-  const media = state.results.slice(0, 10).find((m) => safeUrl(m.bannerImage, true));
-  if (!media) return '';
-  return `
-    <section class="spotlight" aria-label="Trending now">
-      <img src="${esc(safeUrl(media.bannerImage, true))}" alt="">
-      <div>
-        <h2>${esc(titleFor(media))}</h2>
-        <p class="tags">${esc(media.genres.slice(0, 3).join(' · '))}</p>
-        <p>${esc(plainText(media.description))}</p>
-        <button type="button" class="primary" data-act="pick" data-media="${mediaKey(media)}">${findOwned(media.id) ? 'Open' : 'Take a look'}</button>
+/* The revolving wheel of trending covers. */
+
+const wheel = { items: [], at: 0, paused: matchMedia('(prefers-reduced-motion: reduce)').matches, timer: 0 };
+
+function renderWheel() {
+  const box = document.getElementById('spotlight');
+  const browsing = !state.query.trim() && !state.genre && !state.theme && !state.release && state.chart === 'TRENDING_DESC';
+  if (state.discoverState === 'loading') {
+    // Hold its place, so the page doesn't jump when the covers arrive.
+    if (!browsing) box.innerHTML = '';
+    else if (!box.firstElementChild) box.innerHTML = '<div class="spotlight"></div>';
+    return;
+  }
+  const items = browsing ? state.results.filter((m) => safeUrl(m.coverImage?.extraLarge, true)).slice(0, 10) : [];
+  if (items.length < 5) {
+    wheel.items = [];
+    box.innerHTML = '';
+    return;
+  }
+  // Keep turning from the same spot when the page redraws with the same titles.
+  if (items.map(mediaKey).join() !== wheel.items.map(mediaKey).join()) wheel.at = 0;
+  wheel.items = items;
+  box.innerHTML = `
+    <section class="spotlight" aria-roledescription="carousel" aria-label="Trending now">
+      <div class="wheel-back" aria-hidden="true">${items.map(() => '<img alt="">').join('')}</div>
+      <div class="wheel-text"></div>
+      <div class="wheel-side">
+        <div class="wheel">${items.map((media, n) => `
+          <button type="button" class="wheel-cover" data-act="wheel-cover" data-n="${n}"><img src="${esc(safeUrl(media.coverImage.extraLarge, true))}" alt="" draggable="false"></button>`).join('')}
+        </div>
+        <div class="wheel-controls">
+          <button type="button" data-act="wheel-step" data-by="-1" aria-label="Previous title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+          <button type="button" data-act="wheel-pause"></button>
+          <button type="button" data-act="wheel-step" data-by="1" aria-label="Next title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+        </div>
       </div>
     </section>`;
+  turnWheel(0);
+  showWheelPause();
 }
+
+function turnWheel(by) {
+  const box = document.querySelector('.spotlight');
+  const count = wheel.items.length;
+  if (!count || !box?.querySelector('.wheel')) return;
+  wheel.at = (wheel.at + by + count) % count;
+  const media = wheel.items[wheel.at];
+  box.querySelectorAll('.wheel-cover').forEach((cover, n) => {
+    // Distance from the front, going whichever way round is shorter.
+    let away = (n - wheel.at + count) % count;
+    if (away > count / 2) away -= count;
+    const hidden = Math.abs(away) > 2;
+    cover.dataset.away = hidden ? (away > 0 ? 'right' : 'left') : away;
+    cover.tabIndex = hidden ? -1 : 0;
+    cover.setAttribute('aria-hidden', hidden);
+    cover.setAttribute('aria-label', `${away ? 'Show' : 'Open'} ${titleFor(wheel.items[n])}`);
+  });
+  box.querySelectorAll('.wheel-back img').forEach((img, n) => {
+    if (n === wheel.at && !img.src) img.src = safeUrl(media.bannerImage, true) || safeUrl(media.coverImage.extraLarge, true);
+    img.classList.toggle('on', n === wheel.at);
+  });
+  box.querySelector('.wheel-text').innerHTML = `
+    <p class="tags">#${wheel.at + 1} trending${media.genres.length ? ` · ${esc(media.genres.slice(0, 3).join(', '))}` : ''}</p>
+    <h2>${esc(titleFor(media))}</h2>
+    <p class="about">${esc(plainText(media.description))}</p>
+    <button type="button" class="primary" data-act="pick" data-media="${mediaKey(media)}">${findOwned(media.id) ? 'Open' : 'Take a look'}</button>`;
+  startWheel();
+}
+
+// Each turn waits its full time again. It holds still while someone is using it.
+function startWheel() {
+  clearTimeout(wheel.timer);
+  if (wheel.paused) return;
+  wheel.timer = setTimeout(() => {
+    const box = document.querySelector('.spotlight');
+    if (!box?.querySelector('.wheel')) return;
+    const busy = box.matches(':hover') || box.querySelector(':focus-visible') || editor.open || document.hidden
+      || box.getBoundingClientRect().bottom < 0;
+    if (busy) startWheel();
+    else turnWheel(1);
+  }, 4500);
+}
+
+function showWheelPause() {
+  const button = document.querySelector('[data-act=wheel-pause]');
+  if (!button) return;
+  button.setAttribute('aria-label', wheel.paused ? 'Start turning' : 'Stop turning');
+  button.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${wheel.paused ? 'M8 5l11 7-11 7z' : 'M9 5v14M15 5v14'}"/></svg>`;
+}
+
+// Swiping. A swipe must not also count as a tap on the cover under the finger.
+let swipeFrom = null;
+let swiped = false;
+document.addEventListener('pointerdown', (event) => {
+  swiped = false;
+  swipeFrom = event.target.closest('.wheel') ? event.clientX : null;
+});
+document.addEventListener('pointerup', (event) => {
+  if (swipeFrom === null) return;
+  const moved = event.clientX - swipeFrom;
+  swipeFrom = null;
+  if (Math.abs(moved) < 35) return;
+  swiped = true;
+  turnWheel(moved < 0 ? 1 : -1);
+});
+document.addEventListener('pointercancel', () => { swipeFrom = null; });
 
 function renderResults() {
   const box = document.getElementById('results');
   if (!box) return;
-  if (state.discoverState !== 'loading') document.getElementById('spotlight').innerHTML = spotlightHtml();
+  renderWheel();
   document.getElementById('charts').innerHTML = state.query.trim() ? '' : Object.entries(CHARTS).map(([id, label]) =>
     `<button type="button" data-act="chart" data-chart="${id}" aria-pressed="${state.chart === id}">${label}</button>`).join('');
   document.getElementById('genres').innerHTML = ['', ...GENRES].map((genre) =>
@@ -1347,6 +1437,14 @@ const actions = {
   },
   chart: (el) => { state.chart = el.dataset.chart; loadDiscover(); },
   retry: () => loadDiscover(),
+  'wheel-step': (el) => turnWheel(Number(el.dataset.by)),
+  'wheel-pause': () => { wheel.paused = !wheel.paused; showWheelPause(); startWheel(); },
+  'wheel-cover': (el) => {
+    if (swiped) return;
+    const media = wheel.items[el.dataset.n];
+    if (Number(el.dataset.n) !== wheel.at) turnWheel(Number(el.dataset.away));
+    else openEditor(findOwned(media.id, media.kitsu_id) || mediaToEntry(media, ''));
+  },
   'retry-recs': () => { loadRecs(true); renderView(); },
   'export-mal': (el) => exportMal(el),
   'export-csv': () => exportCsv(),
