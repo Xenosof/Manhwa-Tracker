@@ -1,0 +1,797 @@
+'use strict';
+
+const STATUSES = {
+  reading: 'Reading',
+  completed: 'Completed',
+  plan: 'Plan to Read',
+  hold: 'On Hold',
+  dropped: 'Dropped',
+};
+const RELEASE = {
+  RELEASING: 'Ongoing',
+  FINISHED: 'Finished',
+  HIATUS: 'On hiatus',
+  CANCELLED: 'Cancelled',
+  NOT_YET_RELEASED: 'Not out yet',
+};
+const ORIGIN = { KR: 'Manhwa', JP: 'Manga', CN: 'Manhua', TW: 'Manhua' };
+const VIEWS = { library: 'Library', discover: 'Discover', stats: 'Stats' };
+const TABLE = 'manhwa_entries';
+
+const app = document.getElementById('app');
+const editor = document.getElementById('editor');
+const toastBox = document.getElementById('toast');
+
+const state = {
+  user: null,
+  authMode: 'signin', // signin | signup | forgot | recovery
+  entries: [],
+  loading: false,
+  loadError: '',
+  view: 'library',
+  filter: 'all',
+  sort: 'recent',
+  find: '',
+  query: '',
+  chart: 'TRENDING_DESC',
+  results: [],
+  discoverState: 'idle', // idle | loading | ready | error
+  discoverError: '',
+  draft: null,
+};
+
+/* ---------- helpers ---------- */
+
+const esc = (value) =>
+  String(value ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+const num = (value) => (value === null || value === undefined || value === '' ? null : Number(value));
+
+function safeUrl(value, secureOnly = false) {
+  try {
+    const url = new URL(value);
+    if (url.protocol === 'https:' || (!secureOnly && url.protocol === 'http:')) return url.href;
+  } catch { /* not a URL */ }
+  return '';
+}
+
+function plainText(html) {
+  const doc = new DOMParser().parseFromString(String(html || '').replace(/<br\s*\/?>/gi, '\n'), 'text/html');
+  return doc.body.textContent.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+// The newest chapter we know about: typed in by hand, or from AniList.
+function latestOf(entry) {
+  const known = [num(entry.latest_chapter), num(entry.total_chapters)].filter((n) => n > 0);
+  return known.length ? Math.max(...known) : null;
+}
+
+const unread = (entry) => Math.max(0, Math.round(((latestOf(entry) ?? 0) - entry.current_chapter) * 10) / 10);
+const isBehind = (entry) => ['reading', 'hold'].includes(entry.status) && unread(entry) > 0;
+
+let toastTimer;
+function toast(message, actionLabel, action) {
+  clearTimeout(toastTimer);
+  toastBox.replaceChildren(Object.assign(document.createElement('span'), { textContent: message }));
+  if (action) {
+    const button = Object.assign(document.createElement('button'), { type: 'button', textContent: actionLabel });
+    button.onclick = () => { toastBox.classList.remove('show'); action(); };
+    toastBox.append(button);
+  }
+  toastBox.classList.add('show');
+  toastTimer = setTimeout(() => toastBox.classList.remove('show'), action ? 6000 : 3500);
+}
+
+function coverHtml(url, title) {
+  const src = safeUrl(url, true);
+  return src
+    ? `<img src="${esc(src)}" alt="" loading="lazy">`
+    : `<span class="no-cover">${esc(title)}</span>`;
+}
+
+function friendlyDbError(error) {
+  if (error.code === 'PGRST205' || error.code === '42P01') return "The database isn't set up yet. Run schema.sql in the Supabase SQL Editor, then reload.";
+  if (error.code === '23505') return 'That one is already in your list.';
+  return "Couldn't reach your list. Check your connection and try again.";
+}
+
+/* ---------- AniList ---------- */
+
+const MEDIA_FIELDS = `id title { english romaji } synonyms countryOfOrigin status chapters
+  description(asHtml: false) genres averageScore coverImage { extraLarge }`;
+
+async function anilist(query, variables) {
+  let response;
+  try {
+    response = await fetch('https://graphql.anilist.co', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ query, variables }),
+    });
+  } catch {
+    throw new Error("Couldn't reach AniList. Check your connection and try again.");
+  }
+  if (response.status === 429) throw new Error('Too many searches in a row. Wait a minute and try again.');
+  const body = await response.json().catch(() => null);
+  if (!response.ok || !body?.data) throw new Error("AniList isn't responding right now. Try again soon.");
+  return body.data;
+}
+
+// AniList may list a title under another name. Keep the name that was searched for.
+function titleFor(media, query = '') {
+  const main = media.title.english || media.title.romaji;
+  const q = query.trim().toLowerCase();
+  if (q.length < 3) return main;
+  const names = [media.title.english, media.title.romaji].filter(Boolean);
+  if (names.some((name) => name.toLowerCase().includes(q))) return main;
+  return (media.synonyms || []).find((name) => name.toLowerCase().includes(q)) || main;
+}
+
+function mediaToEntry(media, query) {
+  return {
+    anilist_id: media.id,
+    title: titleFor(media, query),
+    cover_url: safeUrl(media.coverImage?.extraLarge, true) || null,
+    description: plainText(media.description) || null,
+    genres: media.genres || [],
+    release_status: media.status,
+    total_chapters: media.chapters,
+    latest_chapter: null,
+    current_chapter: 0,
+    status: 'plan',
+    rating: null,
+    notes: null,
+    reading_url: null,
+  };
+}
+
+let discoverRun = 0;
+async function loadDiscover() {
+  const run = ++discoverRun;
+  const query = state.query.trim();
+  state.discoverState = 'loading';
+  renderResults();
+  try {
+    const data = query
+      ? await anilist(
+          `query ($search: String) { Page(perPage: 30) { media(search: $search, type: MANGA, format_not: NOVEL, isAdult: false) { ${MEDIA_FIELDS} } } }`,
+          { search: query })
+      : await anilist(
+          `query ($sort: [MediaSort]) { Page(perPage: 36) { media(sort: $sort, type: MANGA, format_not: NOVEL, countryOfOrigin: KR, isAdult: false) { ${MEDIA_FIELDS} } } }`,
+          { sort: [state.chart] });
+    if (run !== discoverRun) return;
+    const media = data.Page.media;
+    // Manhwa first, otherwise keep AniList's order.
+    state.results = [...media.filter((m) => m.countryOfOrigin === 'KR'), ...media.filter((m) => m.countryOfOrigin !== 'KR')];
+    state.discoverState = 'ready';
+  } catch (error) {
+    if (run !== discoverRun) return;
+    state.discoverState = 'error';
+    state.discoverError = error.message;
+  }
+  renderResults();
+}
+
+// Pick up new chapter totals and finished series.
+async function refreshReleases() {
+  const tracked = state.entries.filter((e) => e.anilist_id);
+  const userId = state.user?.id;
+  try {
+    for (let i = 0; i < tracked.length; i += 50) {
+      const batch = tracked.slice(i, i + 50);
+      const data = await anilist(
+        'query ($ids: [Int]) { Page(perPage: 50) { media(id_in: $ids, type: MANGA) { id status chapters } } }',
+        { ids: batch.map((e) => e.anilist_id) });
+      if (state.user?.id !== userId) return;
+      for (const media of data.Page.media) {
+        const entry = state.entries.find((e) => e.anilist_id === media.id);
+        if (!entry) continue;
+        const total = media.chapters ?? entry.total_chapters;
+        if (entry.release_status === media.status && entry.total_chapters === total) continue;
+        await saveEntry(entry, { release_status: media.status, total_chapters: total });
+      }
+    }
+  } catch { /* Not essential. It runs again on the next visit. */ }
+}
+
+/* ---------- database ---------- */
+
+const config = window.TRACKER_CONFIG;
+const db = window.supabase?.createClient(config.supabaseUrl, config.supabaseKey);
+
+async function loadEntries() {
+  const userId = state.user.id;
+  state.loading = true;
+  state.loadError = '';
+  render();
+  const { data, error } = await db.from(TABLE).select('*').order('last_read_at', { ascending: false });
+  if (state.user?.id !== userId) return;
+  state.loading = false;
+  if (error) state.loadError = friendlyDbError(error);
+  else state.entries = data;
+  render();
+  if (!error) refreshReleases();
+}
+
+// Show the change straight away, then save. Saves for one title run in order.
+const saveQueue = new Map();
+function saveEntry(entry, changes) {
+  Object.assign(entry, changes);
+  if ('current_chapter' in changes) entry.last_read_at = new Date().toISOString();
+  refreshView();
+  const job = (saveQueue.get(entry.id) || Promise.resolve()).then(async () => {
+    const { data, error } = await db.from(TABLE).update(changes).eq('id', entry.id).select('id');
+    if (error || !data.length) {
+      toast(error ? friendlyDbError(error) : 'That title is no longer in your list.');
+      if (state.user) loadEntries();
+      return false;
+    }
+    return true;
+  });
+  saveQueue.set(entry.id, job);
+  return job;
+}
+
+async function insertEntries(rows) {
+  const { data, error } = await db.from(TABLE).insert(rows).select();
+  if (error) {
+    toast(friendlyDbError(error));
+    return false;
+  }
+  state.entries.unshift(...data);
+  return true;
+}
+
+function setChapter(entry, chapter) {
+  const before = { current_chapter: entry.current_chapter, status: entry.status };
+  const changes = { current_chapter: chapter };
+  if (entry.status === 'plan' || entry.status === 'hold') changes.status = 'reading';
+  saveEntry(entry, changes);
+  const total = num(entry.total_chapters);
+  if (entry.release_status === 'FINISHED' && total && chapter >= total && entry.status !== 'completed') {
+    toast(`You reached the last chapter of ${entry.title}.`, 'Mark completed', () => saveEntry(entry, { status: 'completed' }));
+  } else {
+    toast(`${entry.title}: chapter ${chapter}`, 'Undo', () => saveEntry(entry, before));
+  }
+}
+
+async function addExamples(button) {
+  button.disabled = true;
+  try {
+    const data = await anilist(
+      `query { Page(perPage: 2) { media(id_in: [105398, 151512], type: MANGA) { ${MEDIA_FIELDS} } } }`);
+    const rows = data.Page.media.map((media) => ({
+      ...mediaToEntry(media, media.id === 151512 ? 'Damn Reincarnation' : ''),
+      ...(media.id === 151512 ? { title: 'Damn Reincarnation' } : {}),
+      status: 'reading',
+    }));
+    if (await insertEntries(rows)) render();
+  } catch (error) {
+    toast(error.message);
+  }
+  button.disabled = false;
+}
+
+/* ---------- sign-in screens ---------- */
+
+const AUTH_TEXT = {
+  signin: { title: 'Welcome back', button: 'Sign in' },
+  signup: { title: 'Create your account', button: 'Create account' },
+  forgot: { title: 'Reset your password', button: 'Send reset email' },
+  recovery: { title: 'Choose a new password', button: 'Save password' },
+};
+
+function renderAuth(message = '') {
+  const mode = state.authMode;
+  const text = AUTH_TEXT[mode];
+  const isNew = mode === 'signup' || mode === 'recovery';
+  app.innerHTML = `
+    <main class="auth">
+      <div class="auth-card">
+        <p class="wordmark">Manhwa<b>Tracker</b></p>
+        <h1>${text.title}</h1>
+        <form data-form="auth">
+          ${mode === 'recovery' ? '' : `
+            <label>Email
+              <input name="email" type="email" autocomplete="email" required>
+            </label>`}
+          ${mode === 'forgot' ? '' : `
+            <label>Password
+              <input name="password" type="password" required ${isNew ? 'minlength="8" autocomplete="new-password"' : 'autocomplete="current-password"'}>
+              ${isNew ? '<small>At least 8 characters.</small>' : ''}
+            </label>`}
+          <p class="form-message" role="alert">${esc(message)}</p>
+          <button class="primary" type="submit">${text.button}</button>
+        </form>
+        <div class="auth-links">
+          ${mode === 'signin' ? `
+            <button type="button" data-act="auth-mode" data-mode="signup">Create an account</button>
+            <button type="button" data-act="auth-mode" data-mode="forgot">Forgot password?</button>` : ''}
+          ${mode === 'signup' || mode === 'forgot' ? '<button type="button" data-act="auth-mode" data-mode="signin">Back to sign in</button>' : ''}
+        </div>
+      </div>
+    </main>`;
+}
+
+function friendlyAuthError(error) {
+  const known = {
+    invalid_credentials: "That email and password don't match an account.",
+    email_not_confirmed: 'Confirm your email first, using the link we sent you.',
+    user_already_exists: 'That email already has an account. Sign in instead.',
+    weak_password: 'Pick a stronger password.',
+    same_password: 'Pick a password you have not used here before.',
+    signup_disabled: 'New accounts are turned off right now.',
+    over_email_send_rate_limit: 'Too many emails were sent. Wait an hour and try again.',
+    over_request_rate_limit: 'Too many tries. Wait a few minutes and try again.',
+    email_address_not_authorized: "This site can't send email to that address yet. Ask the owner for help.",
+  };
+  return known[error.code] || error.message || 'Something went wrong. Try again.';
+}
+
+async function submitAuth(form) {
+  const button = form.querySelector('button[type=submit]');
+  const message = form.querySelector('.form-message');
+  const { email, password } = Object.fromEntries(new FormData(form));
+  const here = location.origin + location.pathname;
+  const mode = state.authMode;
+  button.disabled = true;
+  message.textContent = '';
+  let result;
+  if (mode === 'signin') result = await db.auth.signInWithPassword({ email, password });
+  if (mode === 'signup') result = await db.auth.signUp({ email, password, options: { emailRedirectTo: here } });
+  if (mode === 'forgot') result = await db.auth.resetPasswordForEmail(email, { redirectTo: here });
+  if (mode === 'recovery') result = await db.auth.updateUser({ password });
+  button.disabled = false;
+  if (result.error) {
+    message.textContent = friendlyAuthError(result.error);
+  } else if (mode === 'signup' && !result.data.session) {
+    message.textContent = 'Check your email for a link to confirm your account.';
+  } else if (mode === 'forgot') {
+    message.textContent = 'If that email has an account, a reset link is on its way.';
+  } else if (mode === 'recovery') {
+    state.authMode = 'signin';
+    toast('Password saved.');
+    loadEntries();
+  }
+}
+
+/* ---------- main screens ---------- */
+
+function render() {
+  if (!state.user || state.authMode === 'recovery') return renderAuth();
+  const links = Object.entries(VIEWS).map(([key, label]) =>
+    `<a href="#${key}" ${state.view === key ? 'aria-current="page"' : ''}>${label}</a>`).join('');
+  app.innerHTML = `
+    <header class="top">
+      <a class="wordmark" href="#library" aria-label="Manhwa Tracker, library">Manhwa<b>Tracker</b></a>
+      <nav aria-label="Main">${links}</nav>
+      <button type="button" class="quiet sign-out" data-act="sign-out" title="${esc(state.user.email)}">Sign out</button>
+    </header>
+    <main id="view"></main>`;
+  renderView();
+}
+
+function renderView() {
+  const view = document.getElementById('view');
+  if (!view) return;
+  if (state.loading && !state.entries.length) {
+    view.innerHTML = '<p class="boot">Loading your list…</p>';
+  } else if (state.loadError) {
+    view.innerHTML = `<div class="empty"><h1>Your list didn't load</h1><p>${esc(state.loadError)}</p>
+      <button type="button" class="primary" data-act="reload">Try again</button></div>`;
+  } else if (state.view === 'discover') renderDiscover(view);
+  else if (state.view === 'stats') renderStats(view);
+  else renderLibrary(view);
+}
+
+// Redraw after data changes without wiping what someone is typing.
+function refreshView() {
+  if (!state.user || state.authMode === 'recovery') return;
+  if (state.view === 'library' && document.getElementById('grid')) renderLibraryParts();
+  else if (state.view === 'discover' && document.getElementById('results')) renderResults();
+  else renderView();
+}
+
+function progressHtml(entry) {
+  const latest = latestOf(entry);
+  return latest
+    ? `<progress max="${latest}" value="${Math.min(entry.current_chapter, latest)}" aria-label="Chapters read"></progress>`
+    : '';
+}
+
+function heroHtml() {
+  const entry = state.entries
+    .filter((e) => e.status === 'reading')
+    .sort((a, b) => b.last_read_at.localeCompare(a.last_read_at))[0];
+  if (!entry) return '';
+  const latest = latestOf(entry);
+  const link = safeUrl(entry.reading_url);
+  const cover = safeUrl(entry.cover_url, true);
+  return `
+    <section class="hero" aria-label="Continue reading">
+      ${cover ? `<img class="hero-back" src="${esc(cover)}" alt="">` : ''}
+      <button type="button" class="hero-cover" data-act="edit" data-id="${entry.id}" aria-label="Edit ${esc(entry.title)}">${coverHtml(entry.cover_url, entry.title)}</button>
+      <div class="hero-info">
+        <h1>${esc(entry.title)}</h1>
+        <p class="hero-chapter">Chapter <b>${entry.current_chapter}</b>${latest ? ` of ${latest}` : ''}</p>
+        ${progressHtml(entry)}
+        <div class="actions">
+          ${link
+            ? `<a class="primary" href="${esc(link)}" target="_blank" rel="noopener noreferrer">Continue reading</a>`
+            : `<button type="button" class="primary" data-act="edit" data-focus="reading_url" data-id="${entry.id}">Add reading link</button>`}
+          <button type="button" class="secondary" data-act="plus" data-id="${entry.id}">+1 chapter</button>
+        </div>
+      </div>
+    </section>`;
+}
+
+function visibleEntries() {
+  const find = state.find.trim().toLowerCase();
+  const sorters = {
+    recent: (a, b) => b.last_read_at.localeCompare(a.last_read_at),
+    title: (a, b) => a.title.localeCompare(b.title),
+    rating: (a, b) => (b.rating || 0) - (a.rating || 0),
+    unread: (a, b) => unread(b) - unread(a),
+  };
+  return state.entries
+    .filter((e) => state.filter === 'all' || (state.filter === 'behind' ? isBehind(e) : e.status === state.filter))
+    .filter((e) => !find || e.title.toLowerCase().includes(find))
+    .sort(sorters[state.sort]);
+}
+
+function cardHtml(entry) {
+  const latest = latestOf(entry);
+  const left = unread(entry);
+  const badge = isBehind(entry)
+    ? `<span class="badge ${entry.release_status === 'FINISHED' ? 'soft' : ''}">${left} ${entry.release_status === 'FINISHED' ? 'left' : 'new'}</span>`
+    : '';
+  const link = safeUrl(entry.reading_url);
+  return `
+    <article class="card">
+      <button type="button" class="cover" data-act="edit" data-id="${entry.id}" aria-label="Edit ${esc(entry.title)}">
+        ${coverHtml(entry.cover_url, entry.title)}${badge}
+      </button>
+      <h3 title="${esc(entry.title)}">${esc(entry.title)}</h3>
+      <div class="card-row">
+        <p>Ch. <b>${entry.current_chapter}</b>${latest ? ` / ${latest}` : ''}${entry.rating ? `<span class="score">★ ${entry.rating}</span>` : ''}</p>
+        ${link ? `<a class="mini" href="${esc(link)}" target="_blank" rel="noopener noreferrer" aria-label="Continue reading ${esc(entry.title)}">Read</a>` : ''}
+        <button type="button" class="mini plus" data-act="plus" data-id="${entry.id}" aria-label="Add one chapter to ${esc(entry.title)}">+1</button>
+      </div>
+      ${progressHtml(entry)}
+    </article>`;
+}
+
+function renderLibrary(view) {
+  if (!state.entries.length) {
+    view.innerHTML = `
+      <div class="empty">
+        <h1>Your shelf is empty</h1>
+        <p>Search for something you're reading, or start with Solo Leveling and Damn Reincarnation as examples.</p>
+        <div class="actions">
+          <a class="primary" href="#discover">Find manhwa</a>
+          <button type="button" class="secondary" data-act="examples">Add the examples</button>
+        </div>
+      </div>`;
+    return;
+  }
+  view.innerHTML = `
+    <div id="hero"></div>
+    <div id="tabs" class="tabs" role="group" aria-label="Filter by status"></div>
+    <div class="tools">
+      <input type="search" id="find" placeholder="Find in your list" aria-label="Find in your list" value="${esc(state.find)}">
+      <select id="sort" aria-label="Sort by">
+        ${Object.entries({ recent: 'Recently read', title: 'Title', rating: 'Your rating', unread: 'Most unread' })
+          .map(([key, label]) => `<option value="${key}" ${state.sort === key ? 'selected' : ''}>${label}</option>`).join('')}
+      </select>
+    </div>
+    <div id="grid" class="grid"></div>`;
+  renderLibraryParts();
+}
+
+function renderLibraryParts() {
+  if (!state.entries.length) return renderView();
+  // Redrawing replaces the pressed button, so put keyboard focus back on its twin.
+  const active = document.activeElement?.closest?.('#view [data-act]');
+  const key = active && { region: active.closest('#hero, #tabs, #grid')?.id, ...active.dataset };
+
+  const count = (test) => state.entries.filter(test).length;
+  const tabs = [
+    ['all', 'All', state.entries.length],
+    ['behind', 'Unread chapters', count(isBehind)],
+    ...Object.entries(STATUSES).map(([id, label]) => [id, label, count((e) => e.status === id)]),
+  ];
+  document.getElementById('hero').innerHTML = heroHtml();
+  document.getElementById('tabs').innerHTML = tabs.map(([id, label, total]) =>
+    `<button type="button" data-act="filter" data-filter="${id}" aria-pressed="${state.filter === id}">${label} <span>${total}</span></button>`).join('');
+  const shown = visibleEntries();
+  document.getElementById('grid').innerHTML = shown.map(cardHtml).join('')
+    || '<p class="nothing">Nothing here yet.</p>';
+
+  if (key?.region) {
+    const twin = [...document.querySelectorAll(`#${key.region} [data-act="${key.act}"]`)]
+      .find((el) => el.dataset.id === key.id && el.dataset.filter === key.filter);
+    twin?.focus({ preventScroll: true });
+  }
+}
+
+function renderDiscover(view) {
+  view.innerHTML = `
+    <div class="discover-head">
+      <h1>Find something to read</h1>
+      <input type="search" id="query" placeholder="Search by title" aria-label="Search by title" value="${esc(state.query)}" autocomplete="off">
+      <button type="button" class="quiet" data-act="manual">Can't find it? Add it by hand</button>
+    </div>
+    <div id="charts" class="tabs" role="group" aria-label="Browse manhwa"></div>
+    <div id="results" aria-live="polite"></div>`;
+  if (state.discoverState === 'idle') loadDiscover();
+  else renderResults();
+}
+
+function renderResults() {
+  const box = document.getElementById('results');
+  if (!box) return;
+  const charts = { TRENDING_DESC: 'Trending', POPULARITY_DESC: 'Most popular', SCORE_DESC: 'Highest rated' };
+  document.getElementById('charts').innerHTML = state.query.trim() ? '' : Object.entries(charts).map(([id, label]) =>
+    `<button type="button" data-act="chart" data-chart="${id}" aria-pressed="${state.chart === id}">${label}</button>`).join('');
+  if (state.discoverState === 'loading') {
+    box.innerHTML = '<p class="nothing">Searching…</p>';
+  } else if (state.discoverState === 'error') {
+    box.innerHTML = `<p class="nothing">${esc(state.discoverError)}</p><button type="button" class="secondary" data-act="retry">Try again</button>`;
+  } else if (!state.results.length) {
+    box.innerHTML = '<p class="nothing">No matches. Try another spelling, or add it by hand.</p>';
+  } else {
+    box.innerHTML = `<div class="grid">${state.results.map((media) => {
+      const title = titleFor(media, state.query);
+      const owned = state.entries.find((e) => e.anilist_id === media.id);
+      return `
+        <article class="card">
+          <button type="button" class="cover" data-act="pick" data-media="${media.id}" aria-label="${owned ? 'Edit' : 'Add'} ${esc(title)}">
+            ${coverHtml(media.coverImage?.extraLarge, title)}
+            ${owned ? `<span class="badge soft">${STATUSES[owned.status]}</span>` : ''}
+          </button>
+          <h3 title="${esc(title)}">${esc(title)}</h3>
+          <p class="sub">${[ORIGIN[media.countryOfOrigin], RELEASE[media.status]].filter(Boolean).join(' · ')}</p>
+        </article>`;
+    }).join('')}</div>`;
+  }
+}
+
+function renderStats(view) {
+  const list = state.entries;
+  if (!list.length) {
+    view.innerHTML = `<div class="empty"><h1>No stats yet</h1><p>Add a few titles and your reading stats show up here.</p>
+      <a class="primary" href="#discover">Find manhwa</a></div>`;
+    return;
+  }
+  const chapters = list.reduce((sum, e) => sum + Number(e.current_chapter), 0);
+  const rated = list.filter((e) => e.rating);
+  const average = rated.length ? (rated.reduce((sum, e) => sum + e.rating, 0) / rated.length).toFixed(1) : '–';
+  const genres = {};
+  // Titles you only plan to read don't count towards your taste yet.
+  list.filter((e) => e.status !== 'plan').forEach((e) => e.genres.forEach((g) => { genres[g] = (genres[g] || 0) + 1; }));
+  const topGenres = Object.entries(genres).sort((a, b) => b[1] - a[1]).slice(0, 8);
+  const bars = (rows) => {
+    const max = Math.max(1, ...rows.map((r) => r[1]));
+    return `<ul class="bars">${rows.map(([label, value]) =>
+      `<li><span>${esc(label)}</span><progress max="${max}" value="${value}" aria-hidden="true"></progress><b>${value}</b></li>`).join('')}</ul>`;
+  };
+  const best = [...rated].sort((a, b) => b.rating - a.rating).slice(0, 5);
+  view.innerHTML = `
+    <section class="total">
+      <h1><b>${Math.floor(chapters).toLocaleString()}</b> chapters read</h1>
+      <p>${list.length} ${list.length === 1 ? 'title' : 'titles'}, ${list.filter((e) => e.status === 'completed').length} completed, average rating ${average}</p>
+    </section>
+    <div class="stat-columns">
+      <section><h2>By status</h2>${bars(Object.entries(STATUSES).map(([id, label]) => [label, list.filter((e) => e.status === id).length]))}</section>
+      <section><h2>Top genres</h2>${topGenres.length ? bars(topGenres) : '<p class="sub">Start reading something to see your genres.</p>'}</section>
+      <section><h2>Your favourites</h2>${best.length
+        ? `<ol class="best">${best.map((e) => `<li><button type="button" data-act="edit" data-id="${e.id}"><span>${esc(e.title)}</span><b>★ ${e.rating}</b></button></li>`).join('')}</ol>`
+        : '<p class="sub">Rate a title to see it here.</p>'}</section>
+    </div>`;
+}
+
+/* ---------- add and edit window ---------- */
+
+function openEditor(entry, focus) {
+  state.draft = entry;
+  const isNew = !entry.id;
+  const manual = !entry.anilist_id;
+  const options = (items, selected) => items.map(([value, label]) =>
+    `<option value="${value}" ${String(selected ?? '') === String(value) ? 'selected' : ''}>${label}</option>`).join('');
+  editor.innerHTML = `
+    <form data-form="entry">
+      <div class="editor-head">
+        <div class="editor-cover">${coverHtml(entry.cover_url, entry.title || 'No cover')}</div>
+        <div>
+          <h2 id="editor-title">${esc(entry.title || 'Add by hand')}</h2>
+          <p class="sub">${esc([RELEASE[entry.release_status], entry.total_chapters ? `${entry.total_chapters} chapters` : '', ...entry.genres.slice(0, 4)].filter(Boolean).join(' · '))}</p>
+          ${entry.description ? `<p class="description" tabindex="0">${esc(entry.description)}</p>` : ''}
+        </div>
+        <button type="button" class="close" data-act="close" aria-label="Close">×</button>
+      </div>
+      <div class="fields">
+        <label class="wide">Title<input name="title" required maxlength="300" value="${esc(entry.title)}"></label>
+        <label>Status<select name="status">${options(Object.entries(STATUSES), entry.status)}</select></label>
+        <label>Your rating<select name="rating">${options([['', 'Not rated'], ...Array.from({ length: 10 }, (_, i) => [10 - i, `${10 - i} / 10`])], entry.rating)}</select></label>
+        <label>Chapter you're on<input name="current_chapter" type="number" inputmode="decimal" min="0" max="99999" step="0.1" value="${esc(entry.current_chapter)}"></label>
+        <label>Newest chapter out<input name="latest_chapter" type="number" inputmode="decimal" min="0" max="99999" step="0.1" value="${esc(entry.latest_chapter)}" placeholder="${esc(entry.total_chapters ?? 'Not known')}"></label>
+        ${entry.release_status === 'RELEASING' && !entry.total_chapters
+          ? '<p class="hint wide">AniList has no chapter count for this ongoing series. Type the newest chapter to see how far behind you are.</p>' : ''}
+        <label class="wide">Reading link<input name="reading_url" type="url" placeholder="https://" value="${esc(entry.reading_url)}"></label>
+        ${manual ? `
+          <label class="wide">Cover image link<input name="cover_url" type="url" placeholder="https://" value="${esc(entry.cover_url)}"></label>
+          <label class="wide">Genres<input name="genres" placeholder="Action, Fantasy" value="${esc(entry.genres.join(', '))}"></label>` : ''}
+        <label class="wide">Notes<textarea name="notes" rows="3" maxlength="5000">${esc(entry.notes)}</textarea></label>
+      </div>
+      <p class="form-message" role="alert"></p>
+      <div class="editor-foot">
+        ${isNew ? '' : '<button type="button" class="danger" data-act="remove">Remove</button>'}
+        <button type="submit" class="primary">${isNew ? 'Add to list' : 'Save'}</button>
+      </div>
+    </form>`;
+  if (!editor.open) editor.showModal();
+  editor.scrollTop = 0;
+  const field = focus || (entry.title ? 'status' : 'title');
+  editor.querySelector(`[name="${field}"]`)?.focus();
+}
+
+async function submitEntry(form) {
+  const entry = state.draft;
+  const values = Object.fromEntries(new FormData(form));
+  const message = form.querySelector('.form-message');
+  const changes = {
+    title: values.title.trim(),
+    status: values.status,
+    rating: num(values.rating),
+    current_chapter: num(values.current_chapter) ?? 0,
+    latest_chapter: num(values.latest_chapter),
+    reading_url: safeUrl(values.reading_url) || null,
+    notes: values.notes.trim() || null,
+  };
+  if (!changes.title) return void (message.textContent = 'Add a title.');
+  if (values.reading_url && !changes.reading_url) return void (message.textContent = 'The reading link must start with http:// or https://');
+  if ('cover_url' in values) {
+    changes.cover_url = safeUrl(values.cover_url, true) || null;
+    if (values.cover_url && !changes.cover_url) return void (message.textContent = 'The cover link must start with https://');
+    changes.genres = values.genres.split(',').map((g) => g.trim()).filter(Boolean);
+  }
+  // Marking a finished series completed fills in the last chapter.
+  if (changes.status === 'completed' && entry.status !== 'completed' && entry.total_chapters
+      && changes.current_chapter === Number(entry.current_chapter)) {
+    changes.current_chapter = Math.max(changes.current_chapter, entry.total_chapters);
+  }
+  if (entry.id) {
+    if (changes.current_chapter === Number(entry.current_chapter)) delete changes.current_chapter;
+    editor.close();
+    saveEntry(entry, changes);
+    return;
+  }
+  const button = form.querySelector('button[type=submit]');
+  button.disabled = true;
+  if (await insertEntries([{ ...entry, ...changes }])) {
+    editor.close();
+    toast(`${changes.title} added.`);
+    refreshView();
+  }
+  button.disabled = false;
+}
+
+async function removeEntry(button) {
+  if (!button.dataset.sure) {
+    button.dataset.sure = '1';
+    button.textContent = 'Remove for good?';
+    return;
+  }
+  const entry = state.draft;
+  button.disabled = true;
+  const { error } = await db.from(TABLE).delete().eq('id', entry.id);
+  button.disabled = false;
+  if (error) return toast(friendlyDbError(error));
+  state.entries = state.entries.filter((e) => e.id !== entry.id);
+  editor.close();
+  toast(`${entry.title} removed.`);
+  refreshView();
+}
+
+/* ---------- events ---------- */
+
+const actions = {
+  'auth-mode': (el) => { state.authMode = el.dataset.mode; renderAuth(); },
+  'sign-out': async () => {
+    const { error } = await db.auth.signOut({ scope: 'local' });
+    if (error) toast("Couldn't sign out. Try again.");
+  },
+  reload: () => loadEntries(),
+  examples: (el) => addExamples(el),
+  filter: (el) => { state.filter = el.dataset.filter; renderLibraryParts(); },
+  plus: (el) => {
+    const entry = state.entries.find((e) => e.id === el.dataset.id);
+    if (entry) setChapter(entry, Math.floor(Number(entry.current_chapter)) + 1);
+  },
+  edit: (el) => {
+    const entry = state.entries.find((e) => e.id === el.dataset.id);
+    if (entry) openEditor(entry, el.dataset.focus);
+  },
+  chart: (el) => { state.chart = el.dataset.chart; loadDiscover(); },
+  retry: () => loadDiscover(),
+  manual: () => openEditor({
+    title: '', cover_url: null, genres: [], current_chapter: 0, status: 'reading',
+    latest_chapter: null, rating: null, notes: null, reading_url: null,
+  }),
+  pick: (el) => {
+    const id = Number(el.dataset.media);
+    const owned = state.entries.find((e) => e.anilist_id === id);
+    const media = state.results.find((m) => m.id === id);
+    if (owned || media) openEditor(owned || mediaToEntry(media, state.query));
+  },
+  close: () => editor.close(),
+  remove: (el) => removeEntry(el),
+};
+
+document.addEventListener('click', (event) => {
+  if (event.target === editor) return editor.close();
+  const el = event.target.closest('[data-act]');
+  if (el) actions[el.dataset.act]?.(el);
+});
+
+document.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (event.target.dataset.form === 'auth') submitAuth(event.target);
+  if (event.target.dataset.form === 'entry') submitEntry(event.target);
+});
+
+let searchTimer;
+document.addEventListener('input', (event) => {
+  if (event.target.id === 'find') { state.find = event.target.value; renderLibraryParts(); }
+  if (event.target.id === 'query') {
+    state.query = event.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(loadDiscover, 450);
+  }
+});
+
+document.addEventListener('change', (event) => {
+  if (event.target.id === 'sort') { state.sort = event.target.value; renderLibraryParts(); }
+});
+
+function readRoute() {
+  const name = location.hash.slice(1);
+  state.view = VIEWS[name] ? name : 'library';
+}
+
+window.addEventListener('hashchange', () => {
+  readRoute();
+  if (state.user) { render(); window.scrollTo(0, 0); }
+});
+
+/* ---------- start ---------- */
+
+if (!db) {
+  app.innerHTML = '<p class="boot">Part of the site was blocked from loading. Check your connection or ad blocker, then reload.</p>';
+} else {
+  const linkError = new URLSearchParams(location.hash.slice(1)).get('error_description');
+  readRoute();
+  db.auth.onAuthStateChange((event, session) => {
+    // Supabase must finish this callback before it can be called again.
+    setTimeout(() => {
+      if (event === 'PASSWORD_RECOVERY') state.authMode = 'recovery';
+      const user = session?.user || null;
+      const changed = user?.id !== state.user?.id;
+      state.user = user;
+      if (!user) {
+        if (state.authMode === 'recovery') state.authMode = 'signin';
+        state.entries = [];
+        state.find = '';
+        state.filter = 'all';
+        saveQueue.clear();
+        if (editor.open) editor.close();
+        if (changed || event === 'INITIAL_SESSION') renderAuth(linkError || '');
+      } else if (state.authMode === 'recovery') {
+        renderAuth();
+      } else if (changed) {
+        state.authMode = 'signin';
+        loadEntries();
+      }
+    }, 0);
+  });
+}
