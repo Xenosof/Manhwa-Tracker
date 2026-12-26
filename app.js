@@ -24,11 +24,13 @@ const toastBox = document.getElementById('toast');
 
 const state = {
   user: null,
+  ready: false, // true once we know whether someone is signed in
+  pending: null, // title a guest picked before signing up
   authMode: 'signin', // signin | signup | forgot | recovery
   entries: [],
   loading: false,
   loadError: '',
-  view: 'library',
+  view: 'discover',
   filter: 'all',
   sort: 'recent',
   find: '',
@@ -210,7 +212,13 @@ async function loadEntries() {
   if (error) state.loadError = friendlyDbError(error);
   else state.entries = data;
   render();
-  if (!error) refreshReleases();
+  if (error) return;
+  if (state.pending) {
+    const picked = state.pending;
+    state.pending = null;
+    openEditor(state.entries.find((e) => e.anilist_id === picked.anilist_id) || picked);
+  }
+  refreshReleases();
 }
 
 // Show the change straight away, then save. Saves for one title run in order.
@@ -290,6 +298,7 @@ function renderAuth(message = '') {
       <div class="auth-card">
         <p class="wordmark">Manhwa<b>Tracker</b></p>
         <h1>${text.title}</h1>
+        ${state.pending && mode !== 'recovery' ? `<p class="sub picked">Then you can save ${esc(state.pending.title)} to your library.</p>` : ''}
         <form data-form="auth">
           ${mode === 'recovery' ? '' : `
             <label>Email
@@ -309,6 +318,7 @@ function renderAuth(message = '') {
             <button type="button" data-act="auth-mode" data-mode="forgot">Forgot password?</button>` : ''}
           ${mode === 'signup' || mode === 'forgot' ? '<button type="button" data-act="auth-mode" data-mode="signin">Back to sign in</button>' : ''}
         </div>
+        ${mode === 'recovery' ? '' : '<a class="quiet browse" href="#discover">Keep browsing without an account</a>'}
       </div>
     </main>`;
 }
@@ -350,6 +360,7 @@ async function submitAuth(form) {
     message.textContent = 'If that email has an account, a reset link is on its way.';
   } else if (mode === 'recovery') {
     state.authMode = 'signin';
+    readRoute();
     toast('Password saved.');
     loadEntries();
   }
@@ -358,14 +369,17 @@ async function submitAuth(form) {
 /* ---------- main screens ---------- */
 
 function render() {
-  if (!state.user || state.authMode === 'recovery') return renderAuth();
+  if (!state.ready) return;
+  if (state.view === 'signin' || state.authMode === 'recovery') return renderAuth();
   const links = Object.entries(VIEWS).map(([key, label]) =>
     `<a href="#${key}" ${state.view === key ? 'aria-current="page"' : ''}>${label}</a>`).join('');
   app.innerHTML = `
     <header class="top">
-      <a class="wordmark" href="#library" aria-label="Manhwa Tracker, library">Manhwa<b>Tracker</b></a>
+      <a class="wordmark" href="#${state.user ? 'library' : 'discover'}" aria-label="Manhwa Tracker, home">Manhwa<b>Tracker</b></a>
       <nav aria-label="Main">${links}</nav>
-      <button type="button" class="quiet sign-out" data-act="sign-out" title="${esc(state.user.email)}">Sign out</button>
+      ${state.user
+        ? `<button type="button" class="quiet sign-out" data-act="sign-out" title="${esc(state.user.email)}">Sign out</button>`
+        : '<button type="button" class="secondary sign-out" data-act="auth" data-mode="signin">Sign in</button>'}
     </header>
     <main id="view"></main>`;
   renderView();
@@ -374,7 +388,17 @@ function render() {
 function renderView() {
   const view = document.getElementById('view');
   if (!view) return;
-  if (state.loading && !state.entries.length) {
+  if (!state.user && state.view !== 'discover') {
+    view.innerHTML = `
+      <div class="empty">
+        <h1>${state.view === 'stats' ? 'See your reading stats' : 'Make your own library'}</h1>
+        <p>Create an account to save manhwa, keep track of your chapters and get the same list on every device. Browsing doesn't need one.</p>
+        <div class="actions">
+          <button type="button" class="primary" data-act="auth" data-mode="signup">Create an account</button>
+          <button type="button" class="secondary" data-act="auth" data-mode="signin">Sign in</button>
+        </div>
+      </div>`;
+  } else if (state.loading && !state.entries.length) {
     view.innerHTML = '<p class="boot">Loading your list…</p>';
   } else if (state.loadError) {
     view.innerHTML = `<div class="empty"><h1>Your list didn't load</h1><p>${esc(state.loadError)}</p>
@@ -386,7 +410,7 @@ function renderView() {
 
 // Redraw after data changes without wiping what someone is typing.
 function refreshView() {
-  if (!state.user || state.authMode === 'recovery') return;
+  if (state.view === 'signin' || state.authMode === 'recovery') return;
   if (state.view === 'library' && document.getElementById('grid')) renderLibraryParts();
   else if (state.view === 'discover' && document.getElementById('results')) renderResults();
   else renderView();
@@ -519,7 +543,7 @@ function renderDiscover(view) {
     <div class="discover-head">
       <h1>Find something to read</h1>
       <input type="search" id="query" placeholder="Search by title" aria-label="Search by title" value="${esc(state.query)}" autocomplete="off">
-      <button type="button" class="quiet" data-act="manual">Can't find it? Add it by hand</button>
+      ${state.user ? '<button type="button" class="quiet" data-act="manual">Can\'t find it? Add it by hand</button>' : ''}
     </div>
     <div id="charts" class="tabs" role="group" aria-label="Browse manhwa"></div>
     <div id="results" aria-live="polite"></div>`;
@@ -538,14 +562,14 @@ function renderResults() {
   } else if (state.discoverState === 'error') {
     box.innerHTML = `<p class="nothing">${esc(state.discoverError)}</p><button type="button" class="secondary" data-act="retry">Try again</button>`;
   } else if (!state.results.length) {
-    box.innerHTML = '<p class="nothing">No matches. Try another spelling, or add it by hand.</p>';
+    box.innerHTML = `<p class="nothing">No matches. Try another spelling${state.user ? ', or add it by hand' : ''}.</p>`;
   } else {
     box.innerHTML = `<div class="grid">${state.results.map((media) => {
       const title = titleFor(media, state.query);
       const owned = state.entries.find((e) => e.anilist_id === media.id);
       return `
         <article class="card">
-          <button type="button" class="cover" data-act="pick" data-media="${media.id}" aria-label="${owned ? 'Edit' : 'Add'} ${esc(title)}">
+          <button type="button" class="cover" data-act="pick" data-media="${media.id}" aria-label="${!state.user ? 'About' : owned ? 'Edit' : 'Add'} ${esc(title)}">
             ${coverHtml(media.coverImage?.extraLarge, title)}
             ${owned ? `<span class="badge soft">${STATUSES[owned.status]}</span>` : ''}
           </button>
@@ -598,8 +622,7 @@ function openEditor(entry, focus) {
   const manual = !entry.anilist_id;
   const options = (items, selected) => items.map(([value, label]) =>
     `<option value="${value}" ${String(selected ?? '') === String(value) ? 'selected' : ''}>${label}</option>`).join('');
-  editor.innerHTML = `
-    <form data-form="entry">
+  const head = `
       <div class="editor-head">
         <div class="editor-cover">${coverHtml(entry.cover_url, entry.title || 'No cover')}</div>
         <div>
@@ -608,7 +631,22 @@ function openEditor(entry, focus) {
           ${entry.description ? `<p class="description" tabindex="0">${esc(entry.description)}</p>` : ''}
         </div>
         <button type="button" class="close" data-act="close" aria-label="Close">×</button>
-      </div>
+      </div>`;
+  if (!state.user) {
+    // Guests can read about a title. Saving it needs an account.
+    editor.innerHTML = `
+      <div class="preview">${head}
+        <div class="actions">
+          <button type="button" class="primary" data-act="save-pick" data-mode="signup">Sign up to save this</button>
+          <button type="button" class="secondary" data-act="save-pick" data-mode="signin">I have an account</button>
+        </div>
+      </div>`;
+    if (!editor.open) editor.showModal();
+    editor.scrollTop = 0;
+    return;
+  }
+  editor.innerHTML = `
+    <form data-form="entry">${head}
       <div class="fields">
         <label class="wide">Title<input name="title" required maxlength="300" value="${esc(entry.title)}"></label>
         <label>Status<select name="status">${options(Object.entries(STATUSES), entry.status)}</select></label>
@@ -695,7 +733,14 @@ async function removeEntry(button) {
 
 /* ---------- events ---------- */
 
+function openAuth(mode) {
+  state.authMode = mode;
+  location.hash = 'signin';
+}
+
 const actions = {
+  auth: (el) => { state.pending = null; openAuth(el.dataset.mode); },
+  'save-pick': (el) => { state.pending = state.draft; editor.close(); openAuth(el.dataset.mode); },
   'auth-mode': (el) => { state.authMode = el.dataset.mode; renderAuth(); },
   'sign-out': async () => {
     const { error } = await db.auth.signOut({ scope: 'local' });
@@ -756,12 +801,17 @@ document.addEventListener('change', (event) => {
 
 function readRoute() {
   const name = location.hash.slice(1);
-  state.view = VIEWS[name] ? name : 'library';
+  if (VIEWS[name]) state.view = name;
+  else if (name === 'signin' && !state.user) state.view = 'signin';
+  else state.view = state.user ? 'library' : 'discover';
 }
 
 window.addEventListener('hashchange', () => {
   readRoute();
-  if (state.user) { render(); window.scrollTo(0, 0); }
+  if (editor.open) editor.close();
+  if (state.view !== 'signin') state.pending = null;
+  render();
+  window.scrollTo(0, 0);
 });
 
 /* ---------- start ---------- */
@@ -770,7 +820,6 @@ if (!db) {
   app.innerHTML = '<p class="boot">Part of the site was blocked from loading. Check your connection or ad blocker, then reload.</p>';
 } else {
   const linkError = new URLSearchParams(location.hash.slice(1)).get('error_description');
-  readRoute();
   db.auth.onAuthStateChange((event, session) => {
     // Supabase must finish this callback before it can be called again.
     setTimeout(() => {
@@ -778,6 +827,7 @@ if (!db) {
       const user = session?.user || null;
       const changed = user?.id !== state.user?.id;
       state.user = user;
+      state.ready = true;
       if (!user) {
         if (state.authMode === 'recovery') state.authMode = 'signin';
         state.entries = [];
@@ -785,11 +835,20 @@ if (!db) {
         state.filter = 'all';
         saveQueue.clear();
         if (editor.open) editor.close();
-        if (changed || event === 'INITIAL_SESSION') renderAuth(linkError || '');
+        if (event === 'INITIAL_SESSION') {
+          readRoute();
+          if (linkError) { state.view = 'signin'; renderAuth(linkError); } else render();
+        } else if (changed) {
+          history.replaceState(null, '', '#discover');
+          readRoute();
+          render();
+        }
       } else if (state.authMode === 'recovery') {
         renderAuth();
       } else if (changed) {
         state.authMode = 'signin';
+        if (location.hash === '#signin') history.replaceState(null, '', '#library');
+        readRoute();
         loadEntries();
       }
     }, 0);
