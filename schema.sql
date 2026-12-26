@@ -28,6 +28,10 @@ create table if not exists public.manhwa_entries (
 alter table public.manhwa_entries add column if not exists kitsu_id integer;
 create unique index if not exists manhwa_entries_user_kitsu on public.manhwa_entries (user_id, kitsu_id);
 
+-- Newest chapter found automatically, and its MangaUpdates series number.
+alter table public.manhwa_entries add column if not exists auto_chapter numeric;
+alter table public.manhwa_entries add column if not exists mu_id bigint;
+
 -- Remember when a chapter was last read.
 create or replace function public.touch_last_read()
 returns trigger language plpgsql set search_path = '' as $$
