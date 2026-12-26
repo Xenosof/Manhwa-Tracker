@@ -47,6 +47,15 @@ async function findSeries({ titles, year, origin }) {
   return null;
 }
 
+// The status text says how many chapters exist, such as "342 Chapters (Ongoing)" or
+// "S2: 55 Chapters (51-105)". The other number can lag behind it.
+function countIn(status) {
+  const text = String(status || '').replaceAll('\\', '').replaceAll('*', '');
+  const total = text.split(/\bS\d/)[0].match(/(\d{1,4})\s+Chapters/i);
+  const ends = [...text.matchAll(/\(\s*\d{1,4}\s*[-~–]\s*(\d{1,4})\s*\)/g)].map((m) => Number(m[1]));
+  return Math.max(0, total ? Number(total[1]) : 0, ...ends);
+}
+
 async function lookUp(item) {
   const key = item.id ? String(item.id) : JSON.stringify([item.titles, item.year, item.origin]);
   const saved = cache.get(key);
@@ -54,7 +63,8 @@ async function lookUp(item) {
   try {
     const id = item.id || await findSeries(item);
     const series = id ? await askMangaUpdates(`/${id}`) : null;
-    const answer = { id, chapter: series?.latest_chapter > 0 ? series.latest_chapter : null };
+    const newest = Math.max(Number(series?.latest_chapter) || 0, countIn(series?.status));
+    const answer = { id, chapter: newest || null };
     if (cache.size > 2000) cache.clear();
     cache.set(key, { at: Date.now(), answer });
     return answer;

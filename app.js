@@ -57,6 +57,9 @@ const state = {
   discoverState: 'idle', // idle | loading | ready | error
   discoverError: '',
   draft: null,
+  recs: [], // { media, reason }
+  exportNote: '',
+  recsState: 'idle', // idle | loading | ready | error
 };
 
 /* ---------- helpers ---------- */
@@ -82,7 +85,12 @@ function plainText(html) {
 // The newest chapter we know about. A number typed in by hand always wins.
 function latestOf(entry) {
   if (num(entry.latest_chapter) > 0) return num(entry.latest_chapter);
-  const known = [num(entry.auto_chapter), num(entry.total_chapters)].filter((n) => n > 0);
+  const auto = num(entry.auto_chapter) || 0;
+  const total = num(entry.total_chapters) || 0;
+  // A finished series has a reliable total. A small difference is only prologues and
+  // author's notes, but a big one means the story carried on.
+  if (entry.release_status === 'FINISHED' && total) return auto > total + 3 ? auto : total;
+  const known = [auto, total].filter((n) => n > 0);
   return known.length ? Math.max(...known) : null;
 }
 
@@ -314,7 +322,7 @@ async function loadMore() {
     state.page += 1;
     state.hasMore = hasMore;
     state.moreState = 'idle';
-    document.querySelector('#results .grid')?.insertAdjacentHTML('beforeend', fresh.map(resultHtml).join(''));
+    document.querySelector('#results .grid')?.insertAdjacentHTML('beforeend', fresh.map((m) => resultHtml(m)).join(''));
   } catch (error) {
     if (run !== discoverRun) return;
     state.moreState = 'error';
@@ -359,25 +367,24 @@ function lookUpChapter(entry) {
   return chapterCache.get(key);
 }
 
-const needsLookup = (entry) => !(entry.release_status === 'FINISHED' && entry.total_chapters);
 const seriesLink = (id) => `https://www.mangaupdates.com/series/${Number(id).toString(36)}`;
 
 // Remembers when each title was last checked, so visits don't repeat the work.
 function checkedTimes() {
-  try { return JSON.parse(localStorage.getItem('chapters-checked')) || {}; } catch { return {}; }
+  try { return JSON.parse(localStorage.getItem('chapters-checked-2')) || {}; } catch { return {}; }
 }
 function markChecked(ids) {
   const times = checkedTimes();
   const now = Date.now();
   for (const id of Object.keys(times)) if (now - times[id] > RECHECK_MS) delete times[id];
   for (const id of ids) times[id] = now;
-  try { localStorage.setItem('chapters-checked', JSON.stringify(times)); } catch { /* storage is off */ }
+  try { localStorage.setItem('chapters-checked-2', JSON.stringify(times)); } catch { /* storage is off */ }
 }
 
 async function refreshChapters(entries) {
   const userId = state.user?.id;
   const times = checkedTimes();
-  const due = entries.filter((e) => needsLookup(e) && ['reading', 'hold', 'plan'].includes(e.status)
+  const due = entries.filter((e) => ['reading', 'hold', 'plan'].includes(e.status)
     && !(Date.now() - times[e.id] < RECHECK_MS));
   for (let i = 0; i < due.length; i += 5) {
     const batch = due.slice(i, i + 5);
@@ -502,13 +509,20 @@ async function insertEntries(rows) {
 }
 
 function setChapter(entry, chapter) {
+  const latest = latestOf(entry);
+  const finished = entry.release_status === 'FINISHED' && entry.status !== 'completed';
+  const complete = () => saveEntry(entry, { status: 'completed' });
+  if (latest && chapter > latest && chapter > entry.current_chapter) {
+    toast(`Chapter ${latest} is the newest one out.`, finished ? 'Mark completed' : 'Change',
+      finished ? complete : () => openEditor(entry, 'latest_chapter'));
+    return;
+  }
   const before = { current_chapter: entry.current_chapter, status: entry.status };
   const changes = { current_chapter: chapter };
   if (entry.status === 'plan' || entry.status === 'hold') changes.status = 'reading';
   saveEntry(entry, changes);
-  const total = num(entry.total_chapters);
-  if (entry.release_status === 'FINISHED' && total && chapter >= total && entry.status !== 'completed') {
-    toast(`You reached the last chapter of ${entry.title}.`, 'Mark completed', () => saveEntry(entry, { status: 'completed' }));
+  if (finished && latest && chapter >= latest) {
+    toast(`You reached the last chapter of ${entry.title}.`, 'Mark completed', complete);
   } else {
     toast(`${entry.title}: chapter ${chapter}`, 'Undo', () => saveEntry(entry, before));
   }
@@ -838,8 +852,9 @@ function renderMore() {
   }
 }
 
-function resultHtml(media) {
-  const title = titleFor(media, state.query);
+// "reason" replaces the small line under a recommended title.
+function resultHtml(media, reason) {
+  const title = titleFor(media, reason ? '' : state.query);
   const owned = findOwned(media.id, media.kitsu_id);
   return `
     <article class="card">
@@ -848,7 +863,7 @@ function resultHtml(media) {
         ${owned ? `<span class="badge soft">${STATUSES[owned.status]}</span>` : ''}
       </button>
       <h3 title="${esc(title)}">${esc(title)}</h3>
-      <p class="sub">${[ORIGIN[media.countryOfOrigin], RELEASE[media.status]].filter(Boolean).join(' · ')}</p>
+      <p class="sub">${reason ? esc(reason) : [ORIGIN[media.countryOfOrigin], RELEASE[media.status]].filter(Boolean).join(' · ')}</p>
     </article>`;
 }
 
@@ -886,9 +901,203 @@ function renderResults() {
       ? '<p class="nothing">Nothing matches those filters.</p><button type="button" class="secondary" data-act="clear-filters">Clear filters</button>'
       : `<p class="nothing">No matches. Try another spelling${state.user ? ', or add it by hand' : ''}.</p>`;
   } else {
-    box.innerHTML = `<div class="grid">${state.results.map(resultHtml).join('')}</div>`;
+    box.innerHTML = `<div class="grid">${state.results.map((m) => resultHtml(m)).join('')}</div>`;
   }
   renderMore();
+}
+
+/* ---------- taste and recommendations ---------- */
+
+// How much one title says about what you like. Below zero means you didn't.
+function likeScore(entry) {
+  if (entry.rating) return entry.rating - 5.5;
+  if (entry.status === 'dropped') return -2.5;
+  if (entry.status === 'plan' || !Number(entry.current_chapter)) return 0;
+  return { completed: 2.5, reading: 2, hold: 0.5 }[entry.status];
+}
+
+function genreTaste() {
+  const taste = {};
+  for (const entry of state.entries) {
+    const score = likeScore(entry);
+    for (const genre of entry.genres) if (score) taste[genre] = (taste[genre] || 0) + score;
+  }
+  return Object.entries(taste).filter(([, score]) => score > 0).sort((a, b) => b[1] - a[1]);
+}
+
+let recsFor = '';
+async function loadRecs(again) {
+  const liked = state.entries.filter((e) => likeScore(e) > 0).sort((a, b) => likeScore(b) - likeScore(a));
+  const basis = JSON.stringify(liked.map((e) => [e.anilist_id, e.title, likeScore(e)]));
+  if (!again && basis === recsFor) return;
+  recsFor = basis;
+  if (!liked.length) { state.recs = []; state.recsState = 'ready'; return; }
+  state.recsState = 'loading';
+  const taste = genreTaste();
+  const strongest = taste[0]?.[1] || 1;
+  const fit = (media) => (media.genres || []).reduce((sum, g) => sum + (taste.find(([name]) => name === g)?.[1] || 0) / strongest, 0);
+  const usable = (media) => media && media.countryOfOrigin === 'KR' && media.format !== 'NOVEL' && !media.isAdult && media.type === 'MANGA';
+  const found = new Map();
+  try {
+    // What other readers suggest for the titles you liked most.
+    const seeds = liked.filter((e) => e.anilist_id).slice(0, 8);
+    if (seeds.length) {
+      const data = await anilist(
+        `query ($ids: [Int]) { Page(perPage: 8) { media(id_in: $ids, type: MANGA) { id recommendations(sort: RATING_DESC, perPage: 10) {
+          nodes { rating mediaRecommendation { type format isAdult ${MEDIA_FIELDS} } } } } } }`,
+        { ids: seeds.map((e) => e.anilist_id) });
+      for (const source of data.Page.media) {
+        const seed = seeds.find((e) => e.anilist_id === source.id);
+        for (const { rating, mediaRecommendation: media } of source.recommendations.nodes) {
+          if (!usable(media) || rating <= 0) continue;
+          const points = likeScore(seed) * Math.log2(1 + rating);
+          const old = found.get(media.id) || { media, score: fit(media) * 4, best: 0 };
+          old.score += points;
+          if (points > old.best) Object.assign(old, { best: points, reason: `Because you read ${seed.title}` });
+          found.set(media.id, old);
+        }
+      }
+    }
+    // Top up with well-rated titles in your favourite genres.
+    const genres = taste.map(([name]) => name).filter((name) => GENRES.includes(name)).slice(0, 2);
+    if (genres.length && found.size < 24) {
+      const data = await anilist(
+        `query ($genres: [String]) { Page(perPage: 40) { media(genre_in: $genres, sort: SCORE_DESC, popularity_greater: 5000, type: MANGA,
+          format_not: NOVEL, countryOfOrigin: KR, isAdult: false) { ${MEDIA_FIELDS} } } }`,
+        { genres });
+      for (const media of data.Page.media) {
+        if (found.has(media.id)) continue;
+        const genre = genres.find((name) => media.genres.includes(name));
+        found.set(media.id, { media, score: fit(media), reason: `Because you like ${genre}` });
+      }
+    }
+    if (basis !== recsFor) return;
+    state.recs = [...found.values()].sort((a, b) => b.score - a.score);
+    state.recsState = 'ready';
+  } catch {
+    if (basis !== recsFor) return;
+    state.recsState = 'error';
+  }
+  if (state.view === 'stats') refreshView();
+}
+
+function tasteHtml() {
+  const [favourite, second] = genreTaste().map(([name]) => name);
+  if (!favourite) return '<p class="sub">Read or rate a few titles and your favourite genre shows up here.</p>';
+  const mine = state.entries.filter((e) => e.status !== 'plan' && e.genres.includes(favourite));
+  const chapters = Math.floor(mine.reduce((sum, e) => sum + Number(e.current_chapter), 0));
+  const rated = mine.filter((e) => e.rating);
+  const average = rated.length ? ` You rate them ${(rated.reduce((sum, e) => sum + e.rating, 0) / rated.length).toFixed(1)} on average.` : '';
+  return `<p class="taste">Your favourite genre is <b>${esc(favourite)}</b>${second ? `, then ${esc(second)}` : ''}.</p>
+    <p class="sub">${chapters.toLocaleString()} chapters across ${mine.length} ${esc(favourite)} ${mine.length === 1 ? 'title' : 'titles'}.${average}</p>`;
+}
+
+function recsHtml() {
+  if (state.recsState === 'error') return '<p class="nothing">Recommendations didn\'t load.</p><button type="button" class="secondary" data-act="retry-recs">Try again</button>';
+  if (state.recsState !== 'ready') return `<div class="grid" role="status" aria-label="Loading">${'<div class="blank"></div>'.repeat(6)}</div>`;
+  const fresh = state.recs.filter(({ media }) => !findOwned(media.id)).slice(0, 12);
+  return fresh.length
+    ? `<div class="grid">${fresh.map(({ media, reason }) => resultHtml(media, reason)).join('')}</div>`
+    : '<p class="nothing">Read or rate a few titles to get recommendations.</p>';
+}
+
+/* ---------- taking your list elsewhere ---------- */
+
+function download(name, type, text) {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text], { type }));
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+// Kept in state, because the page can redraw while the file is being made.
+function setExportNote(text) {
+  state.exportNote = text;
+  const note = document.getElementById('export-note');
+  if (note) note.textContent = text;
+}
+
+const today = () => new Date().toLocaleDateString('en-CA');
+
+async function malIds() {
+  const ids = new Map();
+  const known = state.entries.filter((e) => e.anilist_id);
+  for (let i = 0; i < known.length; i += 50) {
+    const data = await anilist('query ($ids: [Int]) { Page(perPage: 50) { media(id_in: $ids, type: MANGA) { id idMal } } }',
+      { ids: known.slice(i, i + 50).map((e) => e.anilist_id) });
+    for (const media of data.Page.media) if (media.idMal) ids.set(findOwned(media.id)?.id, media.idMal);
+  }
+  const others = state.entries.filter((e) => e.kitsu_id && !e.anilist_id);
+  for (let i = 0; i < others.length; i += 20) {
+    const body = await kitsu({ 'filter[id]': others.slice(i, i + 20).map((e) => e.kitsu_id).join(','), 'page[limit]': 20, include: 'mappings' });
+    const maps = new Map((body.included || []).map((m) => [m.id, m.attributes]));
+    for (const item of body.data) {
+      const mal = (item.relationships?.mappings?.data || []).map((ref) => maps.get(ref.id)).find((m) => m?.externalSite === 'myanimelist/manga');
+      if (mal) ids.set(findOwned(null, Number(item.id))?.id, Number(mal.externalId));
+    }
+  }
+  return ids;
+}
+
+// MyAnimeList's own list format. AniList can read it too. Notes are left out because
+// both sites may show them publicly.
+function malXml(rows) {
+  const names = { reading: 'Reading', completed: 'Completed', plan: 'Plan to Read', hold: 'On-Hold', dropped: 'Dropped' };
+  const text = (value) => `<![CDATA[${String(value).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '').replaceAll(']]>', ']]]]><![CDATA[>')}]]>`;
+  return `<?xml version="1.0" encoding="UTF-8" ?>
+<myanimelist>
+  <myinfo>
+    <user_export_type>2</user_export_type>
+    <user_total_manga>${rows.length}</user_total_manga>
+  </myinfo>
+${rows.map(({ entry, mal }) => `  <manga>
+    <manga_mangadb_id>${mal}</manga_mangadb_id>
+    <manga_title>${text(entry.title)}</manga_title>
+    <manga_volumes>0</manga_volumes>
+    <manga_chapters>${entry.total_chapters || 0}</manga_chapters>
+    <my_id>0</my_id>
+    <my_read_volumes>0</my_read_volumes>
+    <my_read_chapters>${Math.floor(entry.current_chapter)}</my_read_chapters>
+    <my_start_date>0000-00-00</my_start_date>
+    <my_finish_date>0000-00-00</my_finish_date>
+    <my_score>${entry.rating || 0}</my_score>
+    <my_status>${names[entry.status]}</my_status>
+    <my_times_read>0</my_times_read>
+    <my_tags></my_tags>
+    <update_on_import>1</update_on_import>
+  </manga>`).join('\n')}
+</myanimelist>
+`;
+}
+
+async function exportMal(button) {
+  button.disabled = true;
+  setExportNote('Making your file…');
+  try {
+    const ids = await malIds();
+    const rows = state.entries.filter((e) => ids.has(e.id)).map((entry) => ({ entry, mal: ids.get(entry.id) }));
+    const missing = state.entries.filter((e) => !ids.has(e.id)).map((e) => e.title);
+    if (rows.length) download(`manhwa-list-${today()}.xml`, 'application/xml', malXml(rows));
+    setExportNote(`${rows.length ? `Downloaded ${rows.length} of ${state.entries.length} titles.` : 'None of your titles are on MyAnimeList.'}${
+      missing.length && rows.length ? ` Not on MyAnimeList, so left out: ${missing.join(', ')}.` : ''}`);
+  } catch {
+    setExportNote("Couldn't make the file. Check your connection and try again.");
+  }
+  button.disabled = false;
+}
+
+function exportCsv() {
+  // A leading apostrophe stops spreadsheets from running text as a formula.
+  const cell = (value) => {
+    const text = String(value ?? '');
+    return `"${(/^[=+\-@\t\r]/.test(text) ? `'${text}` : text).replaceAll('"', '""')}"`;
+  };
+  const rows = [['Title', 'Status', 'Chapter', 'Newest chapter', 'Rating', 'Genres', 'Reading link', 'Notes', 'Last read'],
+    ...[...state.entries].sort((a, b) => a.title.localeCompare(b.title)).map((e) => [
+      e.title, STATUSES[e.status], e.current_chapter, latestOf(e), e.rating, e.genres.join(', '), e.reading_url, e.notes, e.last_read_at.slice(0, 10)])];
+  download(`manhwa-list-${today()}.csv`, 'text/csv', `\uFEFF${rows.map((row) => row.map(cell).join(',')).join('\r\n')}\r\n`);
+  setExportNote(`Downloaded ${state.entries.length} titles.`);
 }
 
 function renderStats(view) {
@@ -898,6 +1107,7 @@ function renderStats(view) {
       <a class="primary" href="#discover">Find manhwa</a></div>`;
     return;
   }
+  loadRecs();
   const chapters = list.reduce((sum, e) => sum + Number(e.current_chapter), 0);
   const rated = list.filter((e) => e.rating);
   const average = rated.length ? (rated.reduce((sum, e) => sum + e.rating, 0) / rated.length).toFixed(1) : '–';
@@ -922,7 +1132,24 @@ function renderStats(view) {
       <section><h2>Your favourites</h2>${best.length
         ? `<ol class="best">${best.map((e) => `<li><button type="button" data-act="edit" data-id="${e.id}"><span>${esc(e.title)}</span><b>★ ${e.rating}</b></button></li>`).join('')}</ol>`
         : '<p class="sub">Rate a title to see it here.</p>'}</section>
-    </div>`;
+    </div>
+    <section class="for-you">
+      <h2>Picked for you</h2>
+      ${tasteHtml()}
+      ${recsHtml()}
+    </section>
+    <section class="export">
+      <h2>Take your list with you</h2>
+      <p class="sub">For another site, download the list file, then upload it on
+        <a href="https://myanimelist.net/import.php" target="_blank" rel="noopener noreferrer">MyAnimeList's import page</a> (choose "MyAnimeList Import") or
+        <a href="https://anilist.co/settings/import" target="_blank" rel="noopener noreferrer">AniList's import page</a>. It updates titles already on your list there.
+        The spreadsheet is a copy to keep.</p>
+      <div class="actions">
+        <button type="button" class="primary" data-act="export-mal">Download list file</button>
+        <button type="button" class="secondary" data-act="export-csv">Download spreadsheet</button>
+      </div>
+      <p class="hint" id="export-note" role="status">${esc(state.exportNote)}</p>
+    </section>`;
 }
 
 /* ---------- add and edit window ---------- */
@@ -931,9 +1158,11 @@ function renderStats(view) {
 function showChapterNote(entry, phase) {
   const note = document.getElementById('chapter-note');
   if (!note || state.draft !== entry) return;
-  const auto = num(entry.auto_chapter);
-  if (auto) {
-    note.innerHTML = `Newest chapter: <b>${auto}</b>, from <a href="${seriesLink(entry.mu_id)}" target="_blank" rel="noopener noreferrer">MangaUpdates</a>.${state.user ? ' Only type a number if this one is wrong.' : ''}`;
+  const newest = latestOf({ ...entry, latest_chapter: null });
+  if (newest && entry.release_status === 'FINISHED' && newest === num(entry.total_chapters)) {
+    note.innerHTML = `Finished, with <b>${newest}</b> chapters.`;
+  } else if (newest && entry.mu_id) {
+    note.innerHTML = `Newest chapter: <b>${newest}</b>, from <a href="${seriesLink(entry.mu_id)}" target="_blank" rel="noopener noreferrer">MangaUpdates</a>.${state.user ? ' Only type a number if this one is wrong.' : ''}`;
   } else if (phase === 'looking') {
     note.textContent = 'Finding the newest chapter…';
   } else {
@@ -944,7 +1173,7 @@ function showChapterNote(entry, phase) {
 }
 
 async function fillChapter(entry) {
-  if (!needsLookup(entry) || !entry.title) return;
+  if (!entry.title) return;
   showChapterNote(entry, 'looking');
   try {
     const answer = await lookUpChapter(entry);
@@ -1033,10 +1262,28 @@ async function submitEntry(form) {
     if (values.cover_url && !changes.cover_url) return void (message.textContent = 'The cover link must start with https://');
     changes.genres = values.genres.split(',').map((g) => g.trim()).filter(Boolean);
   }
+  const button = form.querySelector('button[type=submit]');
+  const known = () => latestOf({ ...entry, latest_chapter: changes.latest_chapter });
+  if (!known() && changes.current_chapter > 0) {
+    // Give the chapter lookup a moment, so the check below has a number to use.
+    button.disabled = true;
+    await Promise.race([
+      lookUpChapter({ ...entry, title: changes.title }).then((answer) => applyChapter(entry, answer)).catch(() => {}),
+      new Promise((done) => setTimeout(done, 5000)),
+    ]);
+    button.disabled = false;
+    if (state.draft !== entry || !editor.open) return;
+  }
+  const newest = known();
+  const moved = changes.current_chapter !== Number(entry.current_chapter) || changes.latest_chapter !== num(entry.latest_chapter);
+  if (newest && changes.current_chapter > newest && (moved || !entry.id)) {
+    message.textContent = `Chapter ${newest} is the newest one out, so you can't be on ${changes.current_chapter}. If more are out, put the right number in "Newest chapter out".`;
+    return;
+  }
   // Marking a finished series completed fills in the last chapter.
-  if (changes.status === 'completed' && entry.status !== 'completed' && entry.total_chapters
+  if (changes.status === 'completed' && entry.status !== 'completed' && entry.release_status === 'FINISHED' && newest
       && changes.current_chapter === Number(entry.current_chapter)) {
-    changes.current_chapter = Math.max(changes.current_chapter, entry.total_chapters);
+    changes.current_chapter = newest;
   }
   if (entry.id) {
     if (changes.current_chapter === Number(entry.current_chapter)) delete changes.current_chapter;
@@ -1044,7 +1291,6 @@ async function submitEntry(form) {
     saveEntry(entry, changes);
     return;
   }
-  const button = form.querySelector('button[type=submit]');
   button.disabled = true;
   const row = { ...entry, ...changes };
   if (hints.has(entry)) hints.set(row, hints.get(entry));
@@ -1101,6 +1347,9 @@ const actions = {
   },
   chart: (el) => { state.chart = el.dataset.chart; loadDiscover(); },
   retry: () => loadDiscover(),
+  'retry-recs': () => { loadRecs(true); renderView(); },
+  'export-mal': (el) => exportMal(el),
+  'export-csv': () => exportCsv(),
   more: () => { state.moreState = 'idle'; loadMore(); },
   genre: (el) => {
     state.genre = state.genre === el.dataset.genre ? '' : el.dataset.genre;
@@ -1117,8 +1366,9 @@ const actions = {
     latest_chapter: null, rating: null, notes: null, reading_url: null,
   }),
   pick: (el) => {
-    const media = state.results.find((m) => mediaKey(m) === el.dataset.media);
-    if (media) openEditor(findOwned(media.id, media.kitsu_id) || mediaToEntry(media, state.query));
+    const fromStats = state.view === 'stats';
+    const media = (fromStats ? state.recs.map((r) => r.media) : state.results).find((m) => mediaKey(m) === el.dataset.media);
+    if (media) openEditor(findOwned(media.id, media.kitsu_id) || mediaToEntry(media, fromStats ? '' : state.query));
   },
   close: () => editor.close(),
   remove: (el) => removeEntry(el),
@@ -1183,6 +1433,10 @@ if (!db) {
       if (!user) {
         if (state.authMode === 'recovery') state.authMode = 'signin';
         state.entries = [];
+        state.recs = [];
+        state.exportNote = '';
+        state.recsState = 'idle';
+        recsFor = '';
         state.find = '';
         state.filter = 'all';
         saveQueue.clear();

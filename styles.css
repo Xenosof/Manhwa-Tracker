@@ -184,6 +184,17 @@ progress::-moz-progress-bar { background: var(--accent); }
 .best button:hover span { text-decoration: underline; }
 .best b { flex: none; }
 
+.for-you { margin: 44px 0; }
+.for-you h2, .export h2 { font-size: 24px; margin-bottom: 10px; }
+.for-you .grid { margin-top: 22px; }
+.taste { font-size: 19px; }
+.taste b { color: var(--accent); }
+.export { margin-top: 20px; padding: 24px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel); }
+.export .sub { max-width: 70ch; }
+.export a { color: var(--accent-bright); text-decoration: underline; text-underline-offset: 3px; }
+.export .actions { margin: 18px 0 0; }
+.export .hint { margin-top: 14px; }
+
 /* Sign in */
 .auth { min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 24px; background: radial-gradient(ellipse 90% 55% at 50% 0, #04293a, transparent); }
 .auth-card { width: 100%; max-width: 380px; }
