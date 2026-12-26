@@ -129,9 +129,84 @@ function titleFor(media, query = '') {
   return (media.synonyms || []).find((name) => name.toLowerCase().includes(q)) || main;
 }
 
+/* ---------- Kitsu (fills AniList's gaps) ---------- */
+
+const KITSU_STATUS = { current: 'RELEASING', finished: 'FINISHED', tba: 'NOT_YET_RELEASED', unreleased: 'NOT_YET_RELEASED', upcoming: 'NOT_YET_RELEASED' };
+const KITSU_ORIGIN = { manhwa: 'KR', manga: 'JP', manhua: 'CN' };
+
+async function kitsu(params) {
+  const response = await fetch(`https://kitsu.app/api/edge/manga?${new URLSearchParams(params)}`, { signal: AbortSignal.timeout(8000) });
+  if (!response.ok) throw new Error("Kitsu isn't responding right now.");
+  return response.json();
+}
+
+const words = (text) => String(text || '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+
+// Kitsu search is loose, so keep only titles that contain most of the words typed.
+function matchesQuery(media, query) {
+  const wanted = words(query);
+  const found = new Set([media.title.english, media.title.romaji, ...media.synonyms].flatMap(words));
+  const hits = wanted.filter((w) => [...found].some((f) => f.startsWith(w))).length;
+  return wanted.length > 0 && hits / wanted.length >= 0.6;
+}
+
+async function searchKitsu(query) {
+  const body = await kitsu({ 'filter[text]': query, 'page[limit]': 12, include: 'mappings,categories' });
+  const extra = new Map((body.included || []).map((item) => [`${item.type}:${item.id}`, item.attributes]));
+  const linked = (item, name) => (item.relationships?.[name]?.data || [])
+    .map((ref) => extra.get(`${ref.type}:${ref.id}`)).filter(Boolean);
+  return body.data
+    .filter(({ attributes: a }) => a.ageRating !== 'R18' && !['novel', 'doujin'].includes(a.subtype))
+    .map((item) => {
+      const a = item.attributes;
+      const anilistId = linked(item, 'mappings').find((m) => m.externalSite === 'anilist/manga')?.externalId;
+      return {
+        id: Number(anilistId) || null,
+        kitsu_id: Number(item.id),
+        title: { english: a.titles?.en || a.titles?.en_us || null, romaji: a.canonicalTitle },
+        synonyms: [...Object.values(a.titles || {}), ...(a.abbreviatedTitles || [])].filter(Boolean),
+        countryOfOrigin: KITSU_ORIGIN[a.subtype],
+        status: KITSU_STATUS[a.status] || null,
+        chapters: a.chapterCount || null,
+        description: a.synopsis,
+        genres: linked(item, 'categories').map((c) => c.title).slice(0, 6),
+        coverImage: { extraLarge: a.posterImage?.large || a.posterImage?.original },
+      };
+    })
+    .filter((media) => matchesQuery(media, query));
+}
+
+// Search both places. One being down doesn't stop the other.
+async function searchAll(query) {
+  const [main, more] = await Promise.allSettled([
+    anilist(
+      `query ($search: String) { Page(perPage: 30) { media(search: $search, type: MANGA, format_not: NOVEL, isAdult: false) { ${MEDIA_FIELDS} } } }`,
+      { search: query }),
+    searchKitsu(query),
+  ]);
+  if (main.status === 'rejected' && more.status === 'rejected') throw main.reason;
+  const results = main.status === 'fulfilled' ? main.value.Page.media : [];
+  const extras = more.status === 'fulfilled' ? more.value : [];
+  // Skip anything AniList already showed, by its ID, its main titles or the name on screen.
+  const namesOf = (media) => [media.title.english, media.title.romaji, titleFor(media, query)]
+    .filter(Boolean).map((name) => words(name).join(' '));
+  const ids = new Set(results.map((media) => media.id));
+  const names = new Set(results.flatMap(namesOf));
+  const isNew = (media) => !(media.id && ids.has(media.id)) && !namesOf(media).some((name) => names.has(name));
+  return [...results, ...extras.filter(isNew)];
+}
+
+const mediaKey = (media) => (media.kitsu_id ? `k${media.kitsu_id}` : `a${media.id}`);
+
+function findOwned(anilistId, kitsuId) {
+  return state.entries.find((e) =>
+    (anilistId && e.anilist_id === anilistId) || (kitsuId && e.kitsu_id === kitsuId));
+}
+
 function mediaToEntry(media, query) {
   return {
     anilist_id: media.id,
+    kitsu_id: media.kitsu_id || null,
     title: titleFor(media, query),
     cover_url: safeUrl(media.coverImage?.extraLarge, true) || null,
     description: plainText(media.description) || null,
@@ -154,15 +229,12 @@ async function loadDiscover() {
   state.discoverState = 'loading';
   renderResults();
   try {
-    const data = query
-      ? await anilist(
-          `query ($search: String) { Page(perPage: 30) { media(search: $search, type: MANGA, format_not: NOVEL, isAdult: false) { ${MEDIA_FIELDS} } } }`,
-          { search: query })
-      : await anilist(
+    const media = query
+      ? await searchAll(query)
+      : (await anilist(
           `query ($sort: [MediaSort]) { Page(perPage: 36) { media(sort: $sort, type: MANGA, format_not: NOVEL, countryOfOrigin: KR, isAdult: false) { ${MEDIA_FIELDS} } } }`,
-          { sort: [state.chart] });
+          { sort: [state.chart] })).Page.media;
     if (run !== discoverRun) return;
-    const media = data.Page.media;
     // Manhwa first, otherwise keep AniList's order.
     state.results = [...media.filter((m) => m.countryOfOrigin === 'KR'), ...media.filter((m) => m.countryOfOrigin !== 'KR')];
     state.discoverState = 'ready';
@@ -193,6 +265,20 @@ async function refreshReleases() {
         await saveEntry(entry, { release_status: media.status, total_chapters: total });
       }
     }
+    // Titles that only Kitsu knows.
+    const others = state.entries.filter((e) => e.kitsu_id && !e.anilist_id);
+    for (let i = 0; i < others.length; i += 20) {
+      const body = await kitsu({ 'filter[id]': others.slice(i, i + 20).map((e) => e.kitsu_id).join(','), 'page[limit]': 20 });
+      if (state.user?.id !== userId) return;
+      for (const item of body.data) {
+        const entry = findOwned(null, Number(item.id));
+        if (!entry) continue;
+        const total = item.attributes.chapterCount || entry.total_chapters;
+        const status = KITSU_STATUS[item.attributes.status] || entry.release_status;
+        if (entry.release_status === status && entry.total_chapters === total) continue;
+        await saveEntry(entry, { release_status: status, total_chapters: total });
+      }
+    }
   } catch { /* Not essential. It runs again on the next visit. */ }
 }
 
@@ -216,7 +302,7 @@ async function loadEntries() {
   if (state.pending) {
     const picked = state.pending;
     state.pending = null;
-    openEditor(state.entries.find((e) => e.anilist_id === picked.anilist_id) || picked);
+    openEditor(findOwned(picked.anilist_id, picked.kitsu_id) || picked);
   }
   refreshReleases();
 }
@@ -566,10 +652,10 @@ function renderResults() {
   } else {
     box.innerHTML = `<div class="grid">${state.results.map((media) => {
       const title = titleFor(media, state.query);
-      const owned = state.entries.find((e) => e.anilist_id === media.id);
+      const owned = findOwned(media.id, media.kitsu_id);
       return `
         <article class="card">
-          <button type="button" class="cover" data-act="pick" data-media="${media.id}" aria-label="${!state.user ? 'About' : owned ? 'Edit' : 'Add'} ${esc(title)}">
+          <button type="button" class="cover" data-act="pick" data-media="${mediaKey(media)}" aria-label="${!state.user ? 'About' : owned ? 'Edit' : 'Add'} ${esc(title)}">
             ${coverHtml(media.coverImage?.extraLarge, title)}
             ${owned ? `<span class="badge soft">${STATUSES[owned.status]}</span>` : ''}
           </button>
@@ -619,7 +705,7 @@ function renderStats(view) {
 function openEditor(entry, focus) {
   state.draft = entry;
   const isNew = !entry.id;
-  const manual = !entry.anilist_id;
+  const manual = !entry.anilist_id && !entry.kitsu_id;
   const options = (items, selected) => items.map(([value, label]) =>
     `<option value="${value}" ${String(selected ?? '') === String(value) ? 'selected' : ''}>${label}</option>`).join('');
   const head = `
@@ -654,7 +740,7 @@ function openEditor(entry, focus) {
         <label>Chapter you're on<input name="current_chapter" type="number" inputmode="decimal" min="0" max="99999" step="0.1" value="${esc(entry.current_chapter)}"></label>
         <label>Newest chapter out<input name="latest_chapter" type="number" inputmode="decimal" min="0" max="99999" step="0.1" value="${esc(entry.latest_chapter)}" placeholder="${esc(entry.total_chapters ?? 'Not known')}"></label>
         ${entry.release_status === 'RELEASING' && !entry.total_chapters
-          ? '<p class="hint wide">AniList has no chapter count for this ongoing series. Type the newest chapter to see how far behind you are.</p>' : ''}
+          ? '<p class="hint wide">There\'s no chapter count for this ongoing series. Type the newest chapter to see how far behind you are.</p>' : ''}
         <label class="wide">Reading link<input name="reading_url" type="url" placeholder="https://" value="${esc(entry.reading_url)}"></label>
         ${manual ? `
           <label class="wide">Cover image link<input name="cover_url" type="url" placeholder="https://" value="${esc(entry.cover_url)}"></label>
@@ -764,10 +850,8 @@ const actions = {
     latest_chapter: null, rating: null, notes: null, reading_url: null,
   }),
   pick: (el) => {
-    const id = Number(el.dataset.media);
-    const owned = state.entries.find((e) => e.anilist_id === id);
-    const media = state.results.find((m) => m.id === id);
-    if (owned || media) openEditor(owned || mediaToEntry(media, state.query));
+    const media = state.results.find((m) => mediaKey(m) === el.dataset.media);
+    if (media) openEditor(findOwned(media.id, media.kitsu_id) || mediaToEntry(media, state.query));
   },
   close: () => editor.close(),
   remove: (el) => removeEntry(el),

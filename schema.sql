@@ -5,6 +5,7 @@ create table if not exists public.manhwa_entries (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
   anilist_id integer,
+  kitsu_id integer,
   title text not null check (char_length(title) between 1 and 300),
   cover_url text check (cover_url ~* '^https://'),
   description text,
@@ -22,6 +23,10 @@ create table if not exists public.manhwa_entries (
   last_read_at timestamptz not null default now(),
   unique (user_id, anilist_id)
 );
+
+-- Titles that come from Kitsu instead of AniList.
+alter table public.manhwa_entries add column if not exists kitsu_id integer;
+create unique index if not exists manhwa_entries_user_kitsu on public.manhwa_entries (user_id, kitsu_id);
 
 -- Remember when a chapter was last read.
 create or replace function public.touch_last_read()
